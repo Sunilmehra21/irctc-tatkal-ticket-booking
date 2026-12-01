@@ -37,7 +37,7 @@ let boardingStation = '';
 let quotaType = '';
 let isOpeningDayBooking = false;
 let accommodationClass = '';
-let dateString = '';
+let dateString = '';let dateClicked = false; // set once we have clicked the availability date row
 let refreshTime = 5000; // 5 seconds;
 let paymentType = 'BHIM/UPI'; // Rs 20 chargs for bhim/upi, Rs 30 for cards / net banking / wallets
 let paymentMethod = 'BHIM/ UPI/ USSD';   // or IRCTC eWallet
@@ -908,77 +908,117 @@ function requestedClass(el) {
   for (const w of wanted) if (tokens.has(w)) return true;
   return false;
 }
+
 function refreshTarget(row) {
   if (!row) return null;
-  const avl = Array.from(row.querySelectorAll(AVAILABLE_CLASS)).find(el => requestedClass(el.querySelector('strong')));
-  if (avl) return avl;
+  // Only ever return a class TAB here — clicking it re-enquires availability
+  // without selecting a date (which would double-submit).
   const tabs = Array.from(row.querySelectorAll('p-tabmenu li[role="tab"] a'));
   return tabs.find(el => requestedClass(el)) || null;
 }
 function classTab(row) {
   if (!row) return null;
-  return Array.from(row.querySelectorAll('p-tabmenu li[role="tab"] a')).find(el => requestedClass(el)) || null;
+  // Only tab-like elements: p-tabmenu tabs, role=tab divs, or elements with a
+  // class-tab/cls-tab class. Never match bare button/a by text alone — that
+  // could click Book Now or other non-tab elements.
+  const selectors = [
+    'p-tabmenu li[role="tab"] a',
+    'div[role="tab"]',
+    '.class-tab, .cls-tab',
+    '[class*="class-tab"]',
+    '[class*="cls-tab"]'
+  ];
+  for (const sel of selectors) {
+    const tabs = Array.from(row.querySelectorAll(sel));
+    const found = tabs.find(el => requestedClass(el));
+    if (found) return found;
+  }
+  return null;
+}
+// Find an availability date row (.pre-avl) for the requested class that shows
+// an actual seat status (WL## / confirmed), not just the class label.
+function findAvailableDate(row) {
+  if (!row) return null;
+  return Array.from(row.querySelectorAll(AVAILABLE_CLASS)).find(el => {
+    const strong = el.querySelector('strong');
+    const hasDateMatch = requestedClass(strong);
+    if (!hasDateMatch) return false;
+    // Only require a confirmed .AVAILABLE badge when confirmberths is set;
+    // otherwise accept RAC/waitlist availability too (original behavior).
+    if (confirmberths) return !!el.querySelector('.AVAILABLE');
+    return true;
+  }) || null;
 }
 async function selectAvailableTicket() {
   let rootElement = requestedRow();
-  if (!rootElement) return false;
+  if (!rootElement) { Logger.warn('selectAvailableTicket: train row not found'); return false; }
+
+  // 1. If a class tab exists for the requested class, ensure it is active so
+  //    its availability loads. If no tab is found (UI doesn't use p-tabmenu),
+  //    fall through to step 2 and try to click an availability date directly.
   const tab = classTab(rootElement);
   if (tab) {
     const li = tab.closest('li');
     const active = li && (li.getAttribute('aria-selected') === 'true' || li.classList.contains('ui-state-active'));
-    if (!active && !li?.classList?.contains?.('ui-state-disabled')) { await humanClick(tab); await delay(300); }
-  }
-  const avlTarget = refreshTarget(rootElement);
-  if (!avlTarget) return false;
-
-  // Select the first available date
-  const availableDateElement = avlTarget && avlTarget.querySelector ? avlTarget : Array.from(rootElement.querySelectorAll(AVAILABLE_CLASS)).find(el => requestedClass(el.querySelector('strong')));
-
-  if (availableDateElement) {
-    // Keep a handle to the exact date row clicked; re-validated inside the gate.
-    const chosenDateRow = availableDateElement;
-    // Extract the date string from the first strong element
-    const avlDate = availableDateElement.querySelector('strong')?.textContent || '';
-    const availableSeatElement = availableDateElement.querySelector('.AVAILABLE');
-    if (!requestedClass(availableDateElement.querySelector('strong'))) return false;
-
-    if (!availableSeatElement && confirmberths) {
-      Logger.warn('Confirm Births Seat are not available.');
-      alert('Confirm Births Seat are not available.');
-      return false;
+    if (!active && !li?.classList?.contains?.('ui-state-disabled')) {
+      Logger.info('selectAvailableTicket: clicking class tab for', accommodationClass);
+      await humanClick(tab);
+      // Give IRCTC time to load availability for the newly selected class.
+      await delay(600);
     }
-    // Parse the date string to extract day and month
-    const [day, month] = (avlDate.split(', ')[1] || '').split(' ');
-    const [tday,tmonth,_]= dateString.split('/');
-
-    // Check if the formatted date matches the desired date '25/04'
-    if (day === tday && monthToNumber(month)===tmonth) {
-      await humanClick(availableDateElement); // Click on the available date
-      await delay(100); // Adjust the delay as needed
-
-      // Check if the book ticket button is available
-      const bookTicketButton = rootElement.querySelector(BOOK_NOW_BUTTON);
-      if (bookTicketButton && !bookTicketButton.classList.contains(BUTTON_DISABLE_CLASS)) {
-        // The click runs through the booking gate so a Book Now can never be
-        // fired while another booking step is in flight (the double-submit
-        // that logged users out in PR #102 testing).
-        const clicked = await bookingGate.run(async () => {
-          if (!bookTicketButton.isConnected || rootElement !== requestedRow() || isLoaderVisible(LOADER) ||
-              !chosenDateRow.isConnected || !requestedClass(chosenDateRow.querySelector('strong'))) return false;
-          await humanClick(bookTicketButton); // Click on the book ticket button
-          return true;
-        });
-        if (!clicked) return false;
-        // IRCTC holds the passenger page Continue for a minimum time (~45 s).
-        // Arm the hold here so it is honoured before we click Continue.
-        passengerHoldUntil = Date.now() + PASSENGER_MIN_HOLD_MS;
-        return true; // Indicate that the ticket is selected
-      }
-    }
+  } else {
+    Logger.info('selectAvailableTicket: no class tab found for', accommodationClass, '— trying availability date directly');
   }
-  return false; // Indicate that the ticket selection failed
+
+  // 2. Find an availability date for the requested class that has seat status.
+  const availableDateElement = findAvailableDate(rootElement);
+  if (!availableDateElement) {
+    Logger.warn('selectAvailableTicket: no availability date found for', accommodationClass);
+    return false; // "no availability yet" — caller should wait and retry
+  }
+
+  const avlDate = availableDateElement.querySelector('strong')?.textContent || '';
+  const [day, month] = (avlDate.split(', ')[1] || '').split(' ');
+  const [tday, tmonth, _] = dateString.split('/');
+
+  // Check if the formatted date matches the desired date '25/04'
+  if (day !== tday || monthToNumber(month) !== tmonth) {
+    Logger.warn('selectAvailableTicket: date mismatch', day, month, tday, tmonth);
+    return false; // date not yet loaded — caller should wait and retry
+  }
+
+  // 3. Click the available date (only once — do not re-click on retries).
+  if (!dateClicked) {
+    await humanClick(availableDateElement);
+    await delay(100);
+    dateClicked = true;
+  } else {
+    Logger.info('selectAvailableTicket: date already clicked; skipping re-click');
+  }
+
+  // Keep a handle to the exact date row clicked; re-validated inside the gate.
+  const chosenDateRow = availableDateElement;
+  // 4. Click Book Now — through the gate so it can never fire while another
+  // booking step is in flight (the double-submit that logged users out in
+  // PR #102 testing).
+  const bookTicketButton = rootElement.querySelector(BOOK_NOW_BUTTON);
+  if (!bookTicketButton) { Logger.warn('selectAvailableTicket: Book Now button not found'); return false; }
+  if (bookTicketButton.classList.contains(BUTTON_DISABLE_CLASS)) { Logger.warn('selectAvailableTicket: Book Now button disabled'); return false; }
+
+  const clicked = await bookingGate.run(async () => {
+    if (!bookTicketButton.isConnected || rootElement !== requestedRow() || isLoaderVisible(LOADER) ||
+        !chosenDateRow.isConnected || !requestedClass(chosenDateRow.querySelector('strong'))) return false;
+    await humanClick(bookTicketButton);
+    return true;
+  });
+  if (!clicked) { Logger.warn('selectAvailableTicket: booking gate rejected Book Now'); return false; }
+  // IRCTC holds the passenger page Continue for a minimum time (~45 s).
+  // Arm the hold here so it is honoured before we click Continue.
+  passengerHoldUntil = Date.now() + PASSENGER_MIN_HOLD_MS;
+  Logger.info('selectAvailableTicket: ticket selected successfully');
+  return true; // Indicate that the ticket is selected
 }
-// Create a new MutationObserver
+
 async function bookTicket() {
   const base = Math.max(1000, Number(refreshTime) || 5000);
   const deadline = Date.now() + 180000;
@@ -991,132 +1031,18 @@ async function bookTicket() {
     if (error?.kind === 'terminal' || (inline && !isWorthRetrying(inline))) break;
     if (row && !isLoaderVisible(LOADER)) {
       if (!error && !inline && await selectAvailableTicket()) return true;
-      if (Date.now() >= nextRequest && refreshTarget(row)) {
-        if (requests >= 12) break;
-        // A transient reply usually rotates spa-csrf-token/AuthToken. Waiting
-        // for that rotation (bounded by the backoff) avoids firing the next
-        // enquiry with a stale token - the case that produced repeated errors.
-        let waited = 0, changed = false;
-        const budget = Math.max(base, Math.min(45000, base * 2 ** requests));
-        while (waited < Math.min(budget, 15000)) {
-          const now = tokenSnapshot();
-          if (sessionTokensChanged(lastTokens, now)) { changed = true; lastTokens = now; break; }
-          await delay(500); waited += 500;
-        }
-        Logger.info(changed ? 'IRCTC token rotated; retrying enquiry.' : 'Token unchanged within wait; retrying once.');
+      // selectAvailableTicket() owns the full path: click class tab → wait for
+      // availability → click date row → click Book Now through the gate. If it
+      // returned false (date mismatch, no dates loaded yet, gate rejected), do
+      // NOT re-click the same class tab here — that causes redundant tab clicks
+      // with no date selection or booking progress. Just pace the retry loop
+      // and wait for IRCTC to load availability / clear errors.
+      if (Date.now() >= nextRequest && requests < 12) {
         if (error || inline) await dismissIrctcError({ dismissSelector: ERROR_DISMISS, click: humanClick });
-        const current = requestedRow();
-        const target = current && refreshTarget(current);
-        if (target && !isLoaderVisible(LOADER)) {
-          await humanClick(target);
-          nextRequest = Date.now() + Math.max(base, Math.min(45000, base * 2 ** requests));
-          lastTokens = tokenSnapshot();
-          requests++;
-        }
+        nextRequest = Date.now() + Math.max(base, Math.min(45000, base * 2 ** requests));
+        requests++;
+        lastTokens = tokenSnapshot();
       }
-    }
-    // Passive DOM check. Missing class, missing row or active loader: no click.
-    await delay(500);
-  }
-  alert('Could not confirm the requested train, class and availability. Please continue manually.');
-  return false;
-}
-async function closePopupToProceed() {
-  let popup = document.querySelector(DIALOG_FROM);
-  
-  if (popup) {
-    await humanClick(document.querySelector(DIALOG_ACCEPT));
-    Logger.info('Popup closed.');
-  } else {
-    Logger.info('Popup not found.');
-  }
-}
-async function addNextRow() {
-  const prenextSpan = document.querySelector(PASSENGER_NEXT_ROW);
-
-  if (prenextSpan && prenextSpan.textContent.trim() === PASSENGER_NEXT_ROW_TEXT) {
-    await humanClick(prenextSpan.closest('a'));
-  } else {
-    Logger.warn('Span text does not match or element not found.');
-  }
-}
-async function removeFirstRow(){
-  // delete the first row
-  const firstRow = document.querySelector(PASSENGER_REMOVE_ROW);
-  if(firstRow){
-    await humanClick(firstRow);
-  }
-}
-function processInput() {
-  copyPassengerNames = passengerNames
-    .filter((passenger) => passenger.isSelected)
-    .map((passenger) => passenger.name);
-
-  if (copyPassengerNames.length === 0) {
-    Logger.warn('No selected passenger names found.');
-  } else {
-    Logger.info('Selected passenger names:', copyPassengerNames);
-  }
-}
-
-//autocomplete function
-async function selectAutocompleteOption(index=0,name = passengerNames) {
-  var row = document.querySelectorAll(PASSENGER_COMPONENT)[index];
-  // Find the autocomplete input element
-  var autocompleteInput = row.querySelector(PASSENGER_NAME_INPUT);
-  var ageInput = row.querySelector(PASSENGER_AGE_INPUT);
-  name = name.trim().toLowerCase();
-  // Wait until the age input field is not empty
-  while (ageInput && ageInput.value === '') {
-      // Focus on the autocomplete input to trigger the generation of options
-    autocompleteInput.focus();
-
-    // Create and dispatch an input event with each character of the name
-    var inputEvent = new Event('input', {
-        bubbles: true,
-        cancelable: true
-    });
-    // Append the current character of the name to the input value
-    autocompleteInput.value = name;
-    // Dispatch the input event
-    autocompleteInput.dispatchEvent(inputEvent);
-
-    await delay(600);
-
-    // Get all list items within the autocomplete dropdown
-    var listItems = document.querySelectorAll(PASSENGER_NAME_LIST);
-    // Loop through each list item
-    for (const item of listItems) {
-        // Get the text content of the list item
-        var itemText = item.textContent.trim();
-        
-        // Check if the text content contains the name substring
-        if (textIncludes(itemText,name)) {
-            // Select the list item by simulating a click
-            await humanClick(item);
-            Logger.info("Selected item:", itemText);
-            // Exit the loop after selecting the item
-            break;
-        }
-    }
-    // Wait for 500 milliseconds before checking again
-    await delay(100);
-  }
-}
-async function addMasterPassengerList() {
-  // Process the input (if needed)
-  processInput();
-  // If there's only one passenger name, fill the input data and return
-  if (copyPassengerNames.length === 1) {
-    await selectAutocompleteOption(0,copyPassengerNames[0]);
-  }
-  else{
-    const firstRow = document.querySelector(PASSENGER_REMOVE_ROW);
-    await humanClick(firstRow);
-    for (let index = 0; index < copyPassengerNames.length; index++) {
-      await addNextRow();
-      await delay(200);
-      await selectAutocompleteOption(index, copyPassengerNames[index]);
     }
   }
 }

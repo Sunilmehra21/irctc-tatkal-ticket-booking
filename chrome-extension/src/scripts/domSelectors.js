@@ -33,7 +33,7 @@ export const MODIFY_SEARCH_SELECTORS = {
 
 // Train List Elements
 export const TRAIN_LIST_SELECTORS = {
-    TRAIN_LIST_COMPONENT: 'app-train-list',
+    TRAIN_LIST_COMPONENT: 'app-train-avl-enq',
     TRAIN_COMPONENT: 'app-train-avl-enq',
     FIND_TRAIN_NUMBER: 'app-train-avl-enq .train-heading',
     AVAILABLE_CLASS: '.pre-avl',
